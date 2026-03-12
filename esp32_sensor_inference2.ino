@@ -190,7 +190,7 @@ void hardwareSelfTest() {
   Serial.println();
 }
 
-// Turn all alert outputs off
+// Turn all outputs off
 void alertOff() {
   digitalWrite(LED_GREEN,  LOW);
   digitalWrite(LED_YELLOW, LOW);
@@ -198,19 +198,17 @@ void alertOff() {
   digitalWrite(BUZZER_PIN, LOW);
 }
 
-// NORMAL — green steady on, everything else off, no buzzer
-// Called every loop so green stays continuously lit during normal state
+// NORMAL — green on solid (stays on until next alertOff() call)
 void alertNormal() {
-  digitalWrite(LED_GREEN,  HIGH);
-  digitalWrite(LED_YELLOW, LOW);
-  digitalWrite(LED_RED,    LOW);
-  digitalWrite(BUZZER_PIN, LOW);
+  alertOff();
+  digitalWrite(LED_GREEN, HIGH);
+  // No delay — LED stays lit until the next triggerAlert() call clears it
 }
 
-// FIRE — red LED rapid blink + buzzer, 100ms × 5 (1 second total)
+// FIRE — red LED + buzzer, rapid 100ms blink, repeat for 2 seconds
 void alertFire() {
-  digitalWrite(LED_GREEN, LOW);
-  for (int i = 0; i < 5; i++) {
+  alertOff();
+  for (int i = 0; i < 10; i++) {
     digitalWrite(LED_RED,    HIGH);
     digitalWrite(BUZZER_PIN, HIGH);
     delay(100);
@@ -220,41 +218,40 @@ void alertFire() {
   }
 }
 
-// GAS_LEAK — yellow LED slow blink + buzzer, 500ms on / 700ms off × 3
+// GAS_LEAK — yellow LED + buzzer, slow 500ms blink, repeat for 2 seconds
 void alertGasLeak() {
-  digitalWrite(LED_GREEN, LOW);
-  digitalWrite(LED_RED,   LOW);
-  for (int i = 0; i < 3; i++) {
+  alertOff();
+  for (int i = 0; i < 2; i++) {
     digitalWrite(LED_YELLOW, HIGH);
     digitalWrite(BUZZER_PIN, HIGH);
     delay(500);
     digitalWrite(LED_YELLOW, LOW);
     digitalWrite(BUZZER_PIN, LOW);
-    delay(700);
+    delay(500);
   }
 }
 
-// INTRUSION — yellow + red blink together + 2 short buzzer beeps
+// INTRUSION — yellow + red LED + buzzer, 300ms blink, repeat for 2 seconds
 void alertIntrusion() {
-  digitalWrite(LED_GREEN, LOW);
-  for (int i = 0; i < 2; i++) {
+  alertOff();
+  for (int i = 0; i < 3; i++) {
     digitalWrite(LED_YELLOW, HIGH);
     digitalWrite(LED_RED,    HIGH);
     digitalWrite(BUZZER_PIN, HIGH);
-    delay(200);
+    delay(300);
     digitalWrite(LED_YELLOW, LOW);
     digitalWrite(LED_RED,    LOW);
     digitalWrite(BUZZER_PIN, LOW);
-    delay(200);
+    delay(300);
   }
 }
 
 void triggerAlert(int prediction) {
   switch (prediction) {
-    case 0: alertNormal();    break;  // NORMAL
-    case 1: alertFire();      break;  // FIRE
-    case 2: alertGasLeak();   break;  // GAS_LEAK
-    case 3: alertIntrusion(); break;  // INTRUSION
+    case 0: alertNormal();    break;
+    case 1: alertFire();      break;
+    case 2: alertGasLeak();   break;
+    case 3: alertIntrusion(); break;
     default: alertOff();      break;
   }
 }
@@ -345,7 +342,14 @@ void setup() {
 // =============================================================================
 // Main Loop
 // =============================================================================
+static unsigned long lastSampleTime = 0;
+
 void loop() {
+  // ── Timing gate: only sample + infer every SAMPLE_INTERVAL_MS ──────────────
+  unsigned long now = millis();
+  if (now - lastSampleTime < SAMPLE_INTERVAL_MS) return;
+  lastSampleTime = now;
+
   // ── 1. Read raw sensors ────────────────────────────────────────────────────
   float humidity = dht.readHumidity();
   float tempC    = dht.readTemperature();
@@ -438,45 +442,45 @@ void loop() {
   // Feature importance from training:
   //   motion 0.65 | co 0.18 | temp 0.17 | everything else ~0.00
   //
+  // motionIR = true  → IR pin LOW  → object/person IS present
+  // motionIR = false → IR pin HIGH → nothing detected
+  //
   // Priority order: FIRE (1) > GAS_LEAK (2) > INTRUSION (3) > NORMAL (0)
-  // If multiple conditions trigger simultaneously, highest priority wins.
 
   int   prediction = classifier.predict(features);
   const char* reason = "model";
 
-  // Rule 1 — Flame sensor DO is unambiguous: always FIRE, highest priority.
-  // Checked first — even if motion is also active, fire wins.
+  // Rule 1 — Flame sensor DO fires: always FIRE, highest priority.
   if (flameDO) {
     prediction = 1;
     reason = "flame sensor override";
   }
 
-  // Rule 2 — GAS_LEAK takes priority over INTRUSION.
-  // If model says INTRUSION but MQ-2 is elevated with no flame, it's a gas leak.
+  // Rule 2 — CO elevated + model says INTRUSION → it's actually GAS_LEAK.
   else if (prediction == 3 && nCO > 0.15f) {
     prediction = 2;
     reason = "CO elevated → GAS_LEAK over INTRUSION";
   }
 
-  // Rule 3 — Motion drives INTRUSION. IR sensor on GPIO 27 is active LOW
-  // (LOW = object/person detected). If motion seen but model said NORMAL,
-  // override to INTRUSION — but only if no gas hazard is present.
-  else if (!motionIR && prediction == 0) {
-    // motionIR == false means pin is LOW == motion detected (active LOW sensor)
+  // Rule 3 — Motion present but model said NORMAL → force INTRUSION.
+  // motionIR == true means pin is LOW == object detected (active LOW).
+  else if (motionIR && prediction == 0) {
     prediction = 3;
-    reason = "motion detected (active LOW) → INTRUSION";
+    reason = "motion detected → INTRUSION";
   }
 
-  // Rule 4 — No motion and no flame: suppress false INTRUSION predictions.
-  else if (motionIR && prediction == 3) {
-    // motionIR == true means pin is HIGH == no motion
+  // Rule 4 — No motion but model says INTRUSION → false positive, downgrade.
+  // motionIR == false means pin is HIGH == nothing in front of sensor.
+  else if (!motionIR && prediction == 3) {
     prediction = 0;
     reason = "no motion → downgraded to NORMAL";
   }
 
   // ── 8. Serial output ───────────────────────────────────────────────────────
   printSep();
-  Serial.printf("Time     : %lu ms\n", millis());
+  Serial.printf("Time      : %lu ms\n", millis());
+  Serial.printf("IR pin    : %s  (motionIR=%d)\n",
+                motionIR ? "LOW=DETECTED" : "HIGH=clear", motionIR);
   printSep();
 
   Serial.println("[DHT11]");
@@ -499,18 +503,11 @@ void loop() {
   Serial.printf("  Motion    : %s\n", motionIR ? "DETECTED" : "none");
 
   printSep();
-  Serial.println("[Feature importance snapshot]");
-  Serial.printf("  motion=%.3f  co=%.3f  temp=%.3f  (rolling features ~0)\n",
-                nMotion, nCO, nTemp);
-
-  printSep();
   Serial.printf(">>> PREDICTION : %-10s  [%s] <<<\n",
                 CLASS_NAMES[prediction], reason);
   printSep();
   Serial.println();
 
-  // ── 9. Alert outputs (LEDs + buzzer) ─────────────────────────────────────
+  // ── 9. Alert outputs ─────────────────────────────────────────────────────
   triggerAlert(prediction);
-
-  delay(SAMPLE_INTERVAL_MS);
 }
